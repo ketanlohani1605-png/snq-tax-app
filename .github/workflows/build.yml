@@ -7,6 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       publish: { description: "Let everyone download it", type: boolean, default: false }
+      mac: { description: "Mac to build on (another one if GitHub has none free)", type: choice, default: macos-15, options: [macos-15, macos-26, macos-latest, macos-15-intel] }
 permissions:
   contents: write
 concurrency:
@@ -69,7 +70,7 @@ jobs:
 
   mac:
     needs: test
-    runs-on: macos-15
+    runs-on: ${{ inputs.mac }}
     timeout-minutes: 40
     defaults: { run: { shell: bash, working-directory: src } }
     steps:
@@ -170,6 +171,7 @@ jobs:
           New-Item -ItemType Directory -Force shots | Out-Null
           & {                                                            # what follows goes into the locked report; Show also shows it here
             function Show($text) { Write-Output $text; [Console]::Out.WriteLine($text) }
+            function Has($file, $text) { (Test-Path $file) -and (Select-String -Path $file -Pattern $text -Quiet) }
             Expand-Archive release/SNQ-Tax-windows.zip try
             $exe = "$PWD/try/SNQ Tax/SNQ Tax.exe"
             function Shot($to) {
@@ -186,13 +188,13 @@ jobs:
             $p = Start-Process $exe "--selftest" -PassThru; $null = $p.Handle
             1..10 | ForEach-Object { Start-Sleep 2.5; Shot "test$_" }
             $p.WaitForExit(60000) | Out-Null; Get-Content shots/report.txt; Copy-Item home/log.txt shots/log.txt -ErrorAction SilentlyContinue
-            if (-not (Select-String -Path shots/report.txt -Pattern "SELFTEST OK" -Quiet)) { throw "the start test failed" }
+            if (-not (Has shots/report.txt "SELFTEST OK")) { throw "the start test failed" }
             Show "SELFTEST OK"
             $env:SNQ_TAX_HOLD = "0"
             1..6 | ForEach-Object {
               $env:SNQ_TAX_HOME = "$PWD/home$_"; $env:SNQ_TAX_REPORT = "$PWD/shots/again$_.txt"; $t = Get-Date
               $p = Start-Process $exe "--selftest" -PassThru; $p.WaitForExit(110000) | Out-Null
-              $ok = Select-String -Path "shots/again$_.txt" -Pattern "SELFTEST OK" -Quiet
+              $ok = Has "shots/again$_.txt" "SELFTEST OK"
               Show "start $_ : $ok after $([int]((Get-Date) - $t).TotalSeconds) s"; Get-Content "home$_/log.txt" | Select-String "screens|page|load"
               if (-not $ok) { throw "start $_ failed" }
             }
@@ -206,11 +208,11 @@ jobs:
                 if ($press[-1] -like "*open") { Start-Sleep 4; $keys.SendKeys("$PWD\tests\tradebook.csv"); Start-Sleep 1; Shot "files$seen-b"; $keys.SendKeys("{ENTER}") }
                 if ($press[-1] -like "*save") { Start-Sleep 6; Shot "files$seen-b"; $keys.SendKeys("{ENTER}") }
               }
-              if (Select-String -Path shots/files.txt -Pattern "FILES OK|FAILED" -Quiet -ErrorAction SilentlyContinue) { break }
+              if (Has shots/files.txt "FILES OK|FAILED") { break }
               Start-Sleep 1
             }
-            Shot "files-end"; Get-Content shots/files.txt; Get-ChildItem "$HOME/Downloads" -Filter "*tax*" | Select-Object Name, Length
-            if (-not (Select-String -Path shots/files.txt -Pattern "FILES OK" -Quiet)) { Show "::warning::The files test did not get through on Windows" } else { Show "$(Select-String -Path shots/files.txt -Pattern "FILES OK" | ForEach-Object Line)" }
+            Shot "files-end"; Get-Content shots/files.txt -ErrorAction SilentlyContinue; Get-ChildItem "$HOME/Downloads" -Filter "*tax*" | Select-Object Name, Length
+            if (-not (Has shots/files.txt "FILES OK")) { Show "::warning::The files test did not get through on Windows" } else { Show "$(Select-String -Path shots/files.txt -Pattern "FILES OK" | ForEach-Object Line)" }
             if (-not $p.WaitForExit(5000)) { Stop-Process $p }
             Remove-Item Env:SNQ_TAX_HOME, Env:SNQ_TAX_REPORT, Env:SNQ_TAX_HOLD, Env:SNQ_TAX_FILES
             $p = Start-Process $exe -PassThru; Start-Sleep 14; Shot "start"
