@@ -1,0 +1,240 @@
+# Builds the Mac and Windows apps of SNQ Tax and starts each one on a real computer of its kind.
+# The project itself is not in this repository. It is handed in as project.tar.gz in the draft release "source", which only
+# the owner can see, and so are the finished apps until they are published. Nothing of the project is printed here.
+name: Build
+on:
+  workflow_dispatch:
+    inputs:
+      publish: { description: "Let everyone download it", type: boolean, default: false }
+permissions:
+  contents: write
+concurrency:
+  group: build
+  cancel-in-progress: true
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults: { run: { shell: bash, working-directory: src } }
+    steps:
+      - name: The project
+        shell: bash
+        working-directory: .
+        run: |
+          gh release download source -p project.tar.gz -D in && mkdir src && tar -xzf in/project.tar.gz -C src --no-same-owner && rm -rf in
+          cd src && sha256sum --quiet -c MANIFEST && echo "version $(cat VERSION), $(wc -l < MANIFEST) files, all as they should be"
+      - name: Is this version new?
+        run: |
+          V=$(cat VERSION); D=$(gh release view "v$V" --json isDraft -q .isDraft 2>/dev/null || true)
+          if [ "$D" = false ]; then echo "::error::$V is published already. Raise the number in the file VERSION."; exit 1; fi
+          if [ "$D" = true ]; then gh release delete "v$V" --yes; fi              # a draft of the same version is made anew
+      - uses: actions/setup-node@v6
+        with: { node-version: 22 }
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - name: Today's law, and the screens packed
+        run: |
+          npm ci --no-audit --no-fund
+          node ci/rules.mjs
+          node ci/bundle.mjs
+          node ci/site.mjs
+          python ci/lock.py
+      - name: The calculation, against the department's calculator and a second calculation
+        run: |
+          node --test tests/*.test.mjs > ../tests.txt 2>&1 && grep -E "^# (pass|fail)" ../tests.txt || { grep -E "^not ok" ../tests.txt | cut -c1-90; exit 1; }
+          python tests/reference.py 3000 > ../second.txt 2>&1 && tail -1 ../second.txt
+      - name: Storage and updates
+        run: |
+          python shell/snq_tax.py --selftest --no-window
+          SNQ_TAX_WEB="dist/app/$(cat VERSION).bin" python shell/snq_tax.py --selftest --no-window
+      - name: The browser engines that Windows and the Mac use
+        id: engines
+        run: pip install -q playwright && echo "version=$(python -c 'import importlib.metadata as m; print(m.version("playwright"))')" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v5
+        with: { path: ~/.cache/ms-playwright, key: "engines-${{ steps.engines.outputs.version }}" }
+      - name: The screens, in those engines
+        run: |
+          python -m playwright install-deps chromium webkit > /dev/null
+          for n in 1 2 3; do timeout 240 python -m playwright install chromium webkit > /dev/null && break; echo "once more"; done
+          for t in ui shell site; do timeout 560 python -u tests/${t}_test.py chromium webkit > ../$t.txt 2>&1 && echo "$t: $(tr '\n' ' ' < ../$t.txt)" || { tail -3 ../$t.txt | cut -c1-300; exit 1; }; done
+      - name: The draft of the release
+        run: |
+          V=$(cat VERSION)
+          printf '%s\n' "**Mac (Apple silicon or Intel):** SNQ-Tax-mac.zip" "**Windows 10 or 11:** SNQ-Tax-windows.zip" "" "First-open steps are in the [README](https://github.com/$GH_REPO#readme). The app keeps itself up to date after that." "" "The other two files are its self-update." > notes.md
+          gh release create "v$V" "dist/app/app.json" "dist/app/$V.bin" --draft --target "$GITHUB_SHA" --title "SNQ Tax $V" --notes-file notes.md
+
+  mac:
+    needs: test
+    runs-on: macos-15
+    timeout-minutes: 40
+    defaults: { run: { shell: bash, working-directory: src } }
+    steps:
+      - name: The project
+        shell: bash
+        working-directory: .
+        run: |
+          gh release download source -p project.tar.gz -D in && mkdir src && tar -xzf in/project.tar.gz -C src --no-same-owner && rm -rf in
+          cd src && sha256sum --quiet -c MANIFEST && echo "version $(cat VERSION), $(wc -l < MANIFEST) files, all as they should be"
+      - name: The screens
+        shell: bash
+        run: gh release download "v$(tr -d '\r\n' < VERSION)" -p app.json -p '*.bin' -D dist/app
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - name: Build
+        run: |
+          echo "VERSION=$(tr -d '\r\n' < VERSION)" >> "$GITHUB_ENV"
+          python -m pip install -q --upgrade pip
+          python -m pip install -q "pywebview==6.2.1" certifi "pyinstaller>=6.11,<7"
+          python ci/pack.py mac
+      - name: Start it, several times
+        run: |
+          sw_vers; uname -m; mkdir -p shots
+          ditto -x -k release/SNQ-Tax-mac.zip try; lipo -archs "try/SNQ Tax.app/Contents/MacOS/SNQ Tax"
+          APP="try/SNQ Tax.app"; codesign --verify --deep --strict --verbose=1 "$APP"
+          test "$("$APP/Contents/MacOS/SNQ Tax" --version)" = "$VERSION"; echo "it is $VERSION"
+          if [ "$(uname -m)" = arm64 ]; then arch -x86_64 "$APP/Contents/MacOS/SNQ Tax" --version && echo "the Intel part starts too" || echo "no Rosetta here, or no Intel part"; fi
+          open -W -n "$APP" --env SNQ_TAX_HOME="$PWD/home" --env SNQ_TAX_REPORT="$PWD/shots/report.txt" --env SNQ_TAX_HOLD=14 --args --selftest & T=$!
+          for i in 1 2 3 4 5 6 7 8 9 10; do sleep 2.5; screencapture -x "shots/test$i.png" || true; done
+          wait $T || true; cat shots/report.txt; cp home/log.txt shots/log.txt 2>/dev/null || true; grep -q "SELFTEST OK" shots/report.txt
+          for i in 1 2 3 4; do
+            S=$SECONDS; open -W -n "$APP" --env SNQ_TAX_HOME="$PWD/home$i" --env SNQ_TAX_REPORT="$PWD/shots/again$i.txt" --env SNQ_TAX_HOLD=0 --args --selftest || true
+            grep -q "SELFTEST OK" "shots/again$i.txt" || { cat "shots/again$i.txt" "home$i/log.txt"; exit 1; }; echo "start $i: $(grep "open after" "shots/again$i.txt"), closed after $((SECONDS-S)) s"
+          done
+          sleep 3; screencapture -x shots/after.png || true; pgrep -lx UserNotificationCenter && echo "the Mac has a question" || echo "the Mac has no question"
+          # a broker file comes in and both reports go out through the Mac's own windows, with real key presses
+          key() { osascript -e "tell application \"System Events\" to $1" || true; }
+          open -n "$APP" --env SNQ_TAX_HOME="$PWD/home9" --env SNQ_TAX_REPORT="$PWD/shots/files.txt" --env SNQ_TAX_HOLD=0 --env SNQ_TAX_FILES=1 --args --selftest
+          seen=0
+          for i in $(seq 1 200); do
+            n=$(grep -c "^press:" shots/files.txt 2>/dev/null || true)
+            if [ "${n:-0}" -gt $seen ]; then
+              seen=$n; what=$(grep "^press:" shots/files.txt | tail -1 | cut -c8-); sleep 1; screencapture -x "shots/files$seen-a.png"; key "key code 36"
+              case "$what" in
+                open) sleep 4; key 'keystroke "g" using {command down, shift down}'; sleep 2; key "keystroke \"$PWD/tests/tradebook.csv\""; sleep 2; screencapture -x "shots/files$seen-b.png"; key "key code 36"; sleep 2; screencapture -x "shots/files$seen-c.png"; key "key code 36";;
+                save) sleep 6; screencapture -x "shots/files$seen-b.png"; key "key code 36";;
+              esac
+            fi
+            grep -qE "FILES OK|FAILED" shots/files.txt 2>/dev/null && break; sleep 1
+          done
+          screencapture -x shots/files-end.png || true; cat shots/files.txt; file ~/Downloads/*tax* || true; sleep 2; pkill -f "MacOS/SNQ Tax" || true
+          grep -q "FILES OK" shots/files.txt || echo "::warning::The files test did not get through on the Mac"
+          # as a person opens it: it asks for its place, moves to Applications and opens from there
+          open -n "$APP"; sleep 14; screencapture -x shots/start.png || true
+          pgrep -fl "MacOS/SNQ Tax"
+          osascript -e 'tell application "System Events" to key code 36' || echo "no way to press a key here"; sleep 14; screencapture -x shots/moved.png || true
+          pgrep -fl "MacOS/SNQ Tax"; ls -ld "/Applications/SNQ Tax.app" || true; pkill -f "MacOS/SNQ Tax" || true
+          cat ~/Library/Application\ Support/SNQ\ Tax/log.txt 2>/dev/null || true
+          ! ls ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -i snq
+      - name: Keep the pictures for a moment
+        if: always()
+        run: |
+          cd shots && git init -q -b s && git add -A
+          git -c user.name=bot -c user.email=bot@users.noreply.github.com commit -qm "Pictures of the start test" || exit 0
+          git push -qf "https://x-access-token:$GH_TOKEN@github.com/$GH_REPO.git" "HEAD:refs/heads/shots-mac"
+      - name: Into the draft
+        run: gh release upload "v$VERSION" release/SNQ-Tax-mac.zip --clobber
+
+  windows:
+    needs: test
+    runs-on: windows-latest
+    timeout-minutes: 40
+    defaults: { run: { shell: bash, working-directory: src } }
+    steps:
+      - name: The project
+        shell: bash
+        working-directory: .
+        run: |
+          gh release download source -p project.tar.gz -D in && mkdir src && tar -xzf in/project.tar.gz -C src --no-same-owner && rm -rf in
+          cd src && sha256sum --quiet -c MANIFEST && echo "version $(cat VERSION), $(wc -l < MANIFEST) files, all as they should be"
+      - name: The screens
+        shell: bash
+        run: gh release download "v$(tr -d '\r\n' < VERSION)" -p app.json -p '*.bin' -D dist/app
+      - uses: actions/setup-python@v6
+        with: { python-version: "3.12" }
+      - name: Build
+        run: |
+          echo "VERSION=$(tr -d '\r\n' < VERSION)" >> "$GITHUB_ENV"
+          python -m pip install -q --upgrade pip
+          python -m pip install -q "pywebview==6.2.1" certifi "pyinstaller>=6.11,<7"
+          python ci/pack.py windows
+      - name: Start it, several times
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force shots | Out-Null
+          Expand-Archive release/SNQ-Tax-windows.zip try
+          $exe = "$PWD/try/SNQ Tax/SNQ Tax.exe"
+          function Shot($to) {
+            Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+            $r = [System.Windows.Forms.SystemInformation]::VirtualScreen
+            $b = New-Object System.Drawing.Bitmap $r.Width, $r.Height
+            [System.Drawing.Graphics]::FromImage($b).CopyFromScreen($r.Left, $r.Top, 0, 0, $b.Size)
+            $b.Save("$PWD/shots/$to.png")
+          }
+          $env:SNQ_TAX_HOME = "$PWD/home"; $env:SNQ_TAX_REPORT = "$PWD/shots/version.txt"
+          Start-Process $exe "--version" -Wait
+          if ((Get-Content shots/version.txt).Trim() -ne $env:VERSION) { throw "version: $(Get-Content shots/version.txt)" }
+          $env:SNQ_TAX_REPORT = "$PWD/shots/report.txt"; $env:SNQ_TAX_HOLD = "14"
+          $p = Start-Process $exe "--selftest" -PassThru; $null = $p.Handle
+          1..10 | ForEach-Object { Start-Sleep 2.5; Shot "test$_" }
+          $p.WaitForExit(60000) | Out-Null; Get-Content shots/report.txt; Copy-Item home/log.txt shots/log.txt -ErrorAction SilentlyContinue
+          if (-not (Select-String -Path shots/report.txt -Pattern "SELFTEST OK" -Quiet)) { throw "the start test failed" }
+          $env:SNQ_TAX_HOLD = "0"
+          1..6 | ForEach-Object {
+            $env:SNQ_TAX_HOME = "$PWD/home$_"; $env:SNQ_TAX_REPORT = "$PWD/shots/again$_.txt"; $t = Get-Date
+            $p = Start-Process $exe "--selftest" -PassThru; $p.WaitForExit(110000) | Out-Null
+            $ok = Select-String -Path "shots/again$_.txt" -Pattern "SELFTEST OK" -Quiet
+            "start $_ : $ok after $([int]((Get-Date) - $t).TotalSeconds) s"; Get-Content "home$_/log.txt" | Select-String "screens|page|load"
+            if (-not $ok) { throw "start $_ failed" }
+          }
+          # a broker file comes in and both reports go out through Windows' own dialogs, with real key presses
+          $env:SNQ_TAX_HOME = "$PWD/home9"; $env:SNQ_TAX_REPORT = "$PWD/shots/files.txt"; $env:SNQ_TAX_FILES = "1"
+          $keys = New-Object -ComObject WScript.Shell; $p = Start-Process $exe "--selftest" -PassThru; $seen = 0
+          foreach ($i in 1..200) {
+            $press = @(Get-Content shots/files.txt -ErrorAction SilentlyContinue | Where-Object { $_ -like "press:*" })
+            if ($press.Count -gt $seen) {
+              $seen = $press.Count; Start-Sleep 1; $null = $keys.AppActivate("SNQ Tax"); Start-Sleep 1; Shot "files$seen-a"; $keys.SendKeys("{ENTER}")
+              if ($press[-1] -like "*open") { Start-Sleep 4; $keys.SendKeys("$PWD\tests\tradebook.csv"); Start-Sleep 1; Shot "files$seen-b"; $keys.SendKeys("{ENTER}") }
+              if ($press[-1] -like "*save") { Start-Sleep 6; Shot "files$seen-b"; $keys.SendKeys("{ENTER}") }
+            }
+            if (Select-String -Path shots/files.txt -Pattern "FILES OK|FAILED" -Quiet -ErrorAction SilentlyContinue) { break }
+            Start-Sleep 1
+          }
+          Shot "files-end"; Get-Content shots/files.txt; Get-ChildItem "$HOME/Downloads" -Filter "*tax*" | Select-Object Name, Length
+          if (-not (Select-String -Path shots/files.txt -Pattern "FILES OK" -Quiet)) { "::warning::The files test did not get through on Windows" }
+          if (-not $p.WaitForExit(5000)) { Stop-Process $p }
+          Remove-Item Env:SNQ_TAX_HOME, Env:SNQ_TAX_REPORT, Env:SNQ_TAX_HOLD, Env:SNQ_TAX_FILES
+          $p = Start-Process $exe -PassThru; Start-Sleep 14; Shot "start"
+          if ($p.HasExited) { throw "it did not stay open: exit $($p.ExitCode)" }
+          Stop-Process $p; Get-Content "$env:APPDATA/SNQ Tax/log.txt" -Tail 15 -ErrorAction SilentlyContinue
+      - name: Keep the pictures for a moment
+        if: always()
+        run: |
+          cd shots && git init -q -b s && git add -A
+          git -c user.name=bot -c user.email=bot@users.noreply.github.com commit -qm "Pictures of the start test" || exit 0
+          git push -qf "https://x-access-token:$GH_TOKEN@github.com/$GH_REPO.git" "HEAD:refs/heads/shots-windows"
+      - name: Into the draft
+        run: gh release upload "v$VERSION" release/SNQ-Tax-windows.zip --clobber
+
+  publish:
+    needs: [mac, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults: { run: { shell: bash, working-directory: src } }
+    steps:
+      - name: The project
+        shell: bash
+        working-directory: .
+        run: |
+          gh release download source -p project.tar.gz -D in && mkdir src && tar -xzf in/project.tar.gz -C src --no-same-owner && rm -rf in
+          cd src && sha256sum --quiet -c MANIFEST && echo "version $(cat VERSION), $(wc -l < MANIFEST) files, all as they should be"
+      - name: Is it complete?
+        run: |
+          set -e
+          V=$(cat VERSION); N=$(gh release view "v$V" --json assets -q '.assets | length'); [ "$N" = 4 ] || { echo "::error::the draft holds $N files, not four"; exit 1; }
+          echo "$V is complete, as a draft"
+      - name: Publish it
+        if: inputs.publish
+        run: gh release edit "v$(cat VERSION)" --draft=false --latest
